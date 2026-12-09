@@ -8,6 +8,17 @@ Versions follow [Semantic Versioning 2.0](https://semver.org/spec/v2.0.0.html)
 
 ## Unreleased changes post [1.4.9]
 
+  ### Added
+
+  - Add incremental mode (`dialyzer: [incremental: true]` or `--incremental`, OTP 26+). It uses Dialyzer's incremental analysis: a run re-analyses only changed modules and their dependents, and returns stored warnings for the rest.
+  - Add `dialyzer: [cutoff: true]` (early cutoff, OTP 26 to 29): a classic analysis re-analyses only the modules whose code changed and the callers of functions whose inferred type or spec changed, and reuses stored warnings for the rest. A full analysis runs with `--full` and when the options, deps PLT or Dialyzer version change. `DIALYXIR_CUTOFF=true|false` overrides the setting.
+  - Add `dialyzer: [internals: true]`: call Dialyzer below its public API where that is faster. A classic analysis skips Dialyzer's PLT kind check, which decodes the whole PLT twice. Falls back to the public API on untested Dialyzer versions (other than 5.1 to 6.x) and on errors. `DIALYXIR_INTERNALS=true|false` overrides the setting.
+  - Reuse the previous run's warnings when nothing that affects them has changed: the Dialyzer and OTP versions, the options, the debug info of the analysed beam files and the classic PLT. `--no-cache` always runs the analysis.
+
+  ### Changed
+
+  - The deps PLT no longer includes a non-umbrella project's own app, whose modules every run analyses anyway. This shortens the first PLT build. Umbrella projects, and projects that set `:paths`, `:excluded_paths` or `:exclude_files`, keep their apps in the PLT.
+
 ## [1.4.9] - 2026-11-11
 
   ### Fixed

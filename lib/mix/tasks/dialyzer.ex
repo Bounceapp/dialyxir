@@ -27,6 +27,10 @@ defmodule Mix.Tasks.Dialyzer do
       * `--format ignore_file_strict` - format warnings as `{file, warning_description}` entries for an Elixir term ignore file.
     * `--quiet` - suppress all informational messages
     * `--quiet-with-result` - suppress all informational messages except for the final result message
+    * `--no-cache` - run the analysis even if nothing changed since the last run (see "Result cache" below)
+    * `--full` - with early cutoff on, analyse every module (see "Early cutoff" below)
+    * `--incremental` / `--no-incremental` - use Dialyzer's incremental mode (OTP 26+), overriding
+      the `:incremental` config. See "Incremental mode" below.
 
   Warning flags passed to this task are passed on to `:dialyzer` - e.g.
 
@@ -93,6 +97,52 @@ defmodule Mix.Tasks.Dialyzer do
   * `dialyzer: :plt_core_path` - specify an alternative to `MIX_HOME` to use to store the Erlang and Elixir core files.
 
   * `dialyzer: :ignore_warnings` - specify file path to filter well-known warnings.
+
+  ### Incremental mode
+
+  With `dialyzer: [incremental: true]` (or `--incremental`), Dialyxir uses Dialyzer's incremental
+  mode, available on OTP 26 and later. Dialyzer then keeps a single PLT that holds the project and
+  all of its dependencies, along with the warnings found in each module. A later run re-analyses
+  only the modules that changed and the modules that depend on them, and returns the stored
+  warnings for the rest.
+
+  The first run analyses everything, so it takes about as long as building the classic PLTs.
+  The PLT is written next to the classic one, as a `.iplt` file named after the project's app.
+  Only the project's own modules are reported on. `--plt` builds the PLT without printing
+  warnings, and `--no-check` and `--force-check` have no effect.
+
+  ### Dialyzer internals
+
+  With `dialyzer: [internals: true]`, Dialyxir calls Dialyzer below its public API where that
+  is faster. A classic analysis then skips Dialyzer's PLT kind check, which decodes the whole
+  PLT twice before loading it. On Dialyzer versions other than 5.1 to 6.x (OTP 26 to 29), and
+  on any Dialyzer error, Dialyxir uses the public API. The `DIALYXIR_INTERNALS` environment
+  variable (`true` or `false`) overrides the setting.
+
+  ### Early cutoff
+
+  With `dialyzer: [cutoff: true]`, a classic analysis re-analyses only what an edit affects.
+  This calls Dialyzer below its public API. The first run analyses every module and stores
+  each module's results, warnings and call edges next to the PLT. A later run re-analyses the
+  modules whose code changed, then, wave by wave, the callers of every function whose
+  inferred type or spec changed, and reuses the stored warnings for the rest.
+
+  The warnings matched a full analysis in every case tested, but a stored result can differ
+  from a full analysis's for a recursive type at Dialyzer's depth limit. `--full` runs a full
+  analysis and prints a line when its results differ from the stored ones, as does the first
+  run after the options, the deps PLT or the Dialyzer version change. A run where a quarter or
+  more of the modules changed is a full analysis too, because that is faster.
+  On Dialyzer versions other than 5.1 to 6.0 (OTP 26 to 29), and on any error, Dialyxir runs
+  a normal analysis. The `DIALYXIR_CUTOFF` environment variable (`true` or `false`) overrides
+  the setting.
+
+  ### Result cache
+
+  After each analysis, Dialyxir stores Dialyzer's warnings next to the PLT, with a fingerprint
+  of what produced them: the Dialyzer and OTP versions, the options, the debug info of the
+  analysed beam files (the only part Dialyzer reads) and the classic PLT. When the next run has the same fingerprint,
+  Dialyxir reuses the stored warnings and skips the analysis. Ignore files and output formats
+  still apply on every run. `--no-cache` always runs the analysis.
   """
 
   use Mix.Task
@@ -148,6 +198,9 @@ defmodule Mix.Tasks.Dialyzer do
   @command_options Keyword.merge(@old_options,
                      force_check: :boolean,
                      ignore_exit_status: :boolean,
+                     incremental: :boolean,
+                     cache: :boolean,
+                     full: :boolean,
                      list_unused_filters: :boolean,
                      no_check: :boolean,
                      no_compile: :boolean,
@@ -171,8 +224,10 @@ defmodule Mix.Tasks.Dialyzer do
 
       unless opts[:no_compile], do: Mix.Task.run("compile")
 
+      incremental? = incremental?(opts)
+
       _ =
-        unless no_check?(opts) do
+        unless incremental? or no_check?(opts) do
           info("Finding suitable PLTs")
           force_check? = Keyword.get(opts, :force_check, false)
           check_plt(force_check?)
@@ -210,7 +265,12 @@ defmodule Mix.Tasks.Dialyzer do
       end
 
       warn_old_options(opts)
-      unless opts[:plt], do: run_dialyzer(opts, dargs)
+
+      cond do
+        incremental? and opts[:plt] -> build_incremental_plt(dargs)
+        opts[:plt] -> nil
+        true -> run_dialyzer(opts, dargs, incremental?)
+      end
     else
       info("No mix project found - checking core PLTs...")
       Project.plts_list([], false) |> Plt.check()
@@ -228,6 +288,23 @@ defmodule Mix.Tasks.Dialyzer do
       {apps, _hash} = dependency_hash()
       info("Deleting PLTs")
       Project.plts_list(apps, true, true) |> Plt.check(fun)
+
+      _ =
+        for file <- [
+              Project.incremental_plt_file(),
+              Project.result_cache_file(:classic),
+              Project.result_cache_file(:incremental),
+              Project.result_cache_file(:cutoff)
+            ],
+            File.exists?(file),
+            do: fun.(file, nil, nil, nil)
+
+      _ =
+        if File.dir?(Project.cutoff_dir()) do
+          info("About to delete early cutoff state: #{Project.cutoff_dir()}")
+          File.rm_rf!(Project.cutoff_dir())
+        end
+
       info("About to delete PLT hash file: #{plt_hash_file()}")
       File.rm(plt_hash_file())
     end
@@ -266,18 +343,19 @@ defmodule Mix.Tasks.Dialyzer do
     end
   end
 
-  defp run_dialyzer(opts, dargs) do
-    args = [
-      {:check_plt, opts[:force_check] || false},
-      {:init_plt, String.to_charlist(Project.plt_file())},
-      {:files, Project.dialyzer_files()},
-      {:warnings, dialyzer_warnings(dargs)},
-      {:format, Keyword.get_values(opts, :format)},
-      {:raw, opts[:raw]},
-      {:list_unused_filters, opts[:list_unused_filters]},
-      {:ignore_exit_status, opts[:ignore_exit_status]},
-      {:quiet_with_result, opts[:quiet_with_result]}
-    ]
+  defp run_dialyzer(opts, dargs, incremental?) do
+    args =
+      analysis_args(incremental?, opts, dargs) ++
+        [
+          {:format, Keyword.get_values(opts, :format)},
+          {:raw, opts[:raw]},
+          {:list_unused_filters, opts[:list_unused_filters]},
+          {:ignore_exit_status, opts[:ignore_exit_status]},
+          {:quiet_with_result, opts[:quiet_with_result]},
+          {:result_cache, result_cache(opts, incremental?)},
+          {:internals, Project.internals?()},
+          {:cutoff, cutoff_options(opts)}
+        ]
 
     {status, exit_status, [time | result]} = Dialyzer.dialyze(args)
     info(time)
@@ -306,6 +384,73 @@ defmodule Mix.Tasks.Dialyzer do
       error("Halting VM with exit status #{exit_status}")
       System.halt(exit_status)
     end
+  end
+
+  defp analysis_args(false = _incremental?, opts, dargs) do
+    [
+      {:check_plt, opts[:force_check] || false},
+      {:init_plt, String.to_charlist(Project.plt_file())},
+      {:files, Project.dialyzer_files()},
+      {:warnings, dialyzer_warnings(dargs)}
+    ]
+  end
+
+  defp analysis_args(true = _incremental?, _opts, dargs) do
+    {files, warning_files} = Project.incremental_files()
+
+    report_mode =
+      if Mix.shell() == Mix.Shell.Quiet, do: :quiet, else: :normal
+
+    [
+      {:analysis_type, :incremental},
+      {:init_plt, String.to_charlist(Project.incremental_plt_file())},
+      {:files, files},
+      {:warning_files, warning_files},
+      {:warnings, dialyzer_warnings(dargs)},
+      {:report_mode, report_mode}
+    ]
+  end
+
+  defp build_incremental_plt(dargs) do
+    info("Building #{Path.basename(Project.incremental_plt_file())}")
+
+    {duration_us, _warnings} =
+      :timer.tc(fn ->
+        try do
+          :dialyzer.run(analysis_args(true, [], dargs))
+        catch
+          {:dialyzer_error, msg} -> error(color(":dialyzer.run error: #{msg}", :red))
+        end
+      end)
+
+    info(Dialyxir.Formatter.formatted_time(duration_us))
+  end
+
+  defp incremental?(opts) do
+    requested? = Keyword.get(opts, :incremental, Project.incremental?())
+    supported? = :erlang.system_info(:otp_release) |> List.to_integer() >= 26
+
+    if requested? and not supported? do
+      warning("Incremental mode needs OTP 26 or later; using the classic PLTs instead.")
+    end
+
+    requested? and supported?
+  end
+
+  # --full asks for an analysis, so it skips the result cache.
+  defp result_cache(opts, incremental?) do
+    kind =
+      cond do
+        incremental? -> :incremental
+        Project.cutoff?() -> :cutoff
+        true -> :classic
+      end
+
+    if opts[:cache] != false and opts[:full] != true, do: Project.result_cache_file(kind)
+  end
+
+  defp cutoff_options(opts) do
+    if Project.cutoff?(), do: [dir: Project.cutoff_dir(), full: opts[:full] == true]
   end
 
   defp dialyzer_warnings(dargs) do
@@ -418,7 +563,7 @@ defmodule Mix.Tasks.Dialyzer do
 
   @spec dependency_hash :: {[atom()], binary()}
   def dependency_hash do
-    apps = Project.cons_apps()
+    apps = Project.deps_plt_apps()
     apps |> inspect() |> info()
     hash = :crypto.hash(:sha, lock_file() <> :erlang.term_to_binary(apps))
     {apps, hash}

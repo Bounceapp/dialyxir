@@ -11,7 +11,10 @@ defmodule Dialyxir.Dialyzer do
       :format,
       :list_unused_filters,
       :ignore_exit_status,
-      :quiet_with_result
+      :quiet_with_result,
+      :result_cache,
+      :internals,
+      :cutoff
     ]
 
     @default_formatter Dialyxir.Formatter.Dialyxir
@@ -41,7 +44,17 @@ defmodule Dialyxir.Dialyzer do
         |> inspect(label: "dialyzer args", pretty: true, limit: 8)
         |> info
 
-        {duration_us, result} = :timer.tc(&:dialyzer.run/1, [args])
+        {duration_us, result} =
+          :timer.tc(fn ->
+            dialyze =
+              cond do
+                split[:cutoff] -> &Dialyxir.Cutoff.run(&1, split[:cutoff])
+                split[:internals] -> &Dialyxir.Internals.run/1
+                true -> &:dialyzer.run/1
+              end
+
+            Dialyxir.ResultCache.run(args, split[:result_cache], dialyze)
+          end)
 
         formatted_time_elapsed = Formatter.formatted_time(duration_us)
 

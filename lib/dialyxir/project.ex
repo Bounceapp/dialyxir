@@ -9,21 +9,88 @@ defmodule Dialyxir.Project do
   # Maximum depth in the dependency tree to traverse before giving up.
   @max_dep_traversal_depth 100
 
-  def plts_list(deps, include_project \\ true, exclude_core \\ false) do
-    elixir_apps = [:elixir]
-    erlang_apps = [:erts, :kernel, :stdlib, :crypto]
+  @elixir_apps [:elixir]
+  @erlang_apps [:erts, :kernel, :stdlib, :crypto]
 
+  def plts_list(deps, include_project \\ true, exclude_core \\ false) do
     core_plts =
       if exclude_core do
         []
       else
-        [{elixir_plt(), elixir_apps}, {erlang_plt(), erlang_apps}]
+        [{elixir_plt(), @elixir_apps}, {erlang_plt(), @erlang_apps}]
       end
 
     if include_project do
-      [{plt_file(), deps ++ elixir_apps ++ erlang_apps} | core_plts]
+      [{plt_file(), deps ++ @elixir_apps ++ @erlang_apps} | core_plts]
     else
       core_plts
+    end
+  end
+
+  def incremental? do
+    dialyzer_config()[:incremental] == true
+  end
+
+  # DIALYXIR_CUTOFF=true or false overrides the project's setting.
+  def cutoff? do
+    case System.get_env("DIALYXIR_CUTOFF") do
+      "true" -> true
+      "false" -> false
+      _ -> dialyzer_config()[:cutoff] == true
+    end
+  end
+
+  def cutoff_dir, do: project_file(".cutoff")
+
+  # DIALYXIR_INTERNALS=true or false overrides the project's setting.
+  def internals? do
+    case System.get_env("DIALYXIR_INTERNALS") do
+      "true" -> true
+      "false" -> false
+      _ -> dialyzer_config()[:internals] == true
+    end
+  end
+
+  # Keyed by app so an umbrella root and its children, which share `plt_local_path`,
+  # each keep their own cache: one file set replacing another forces a re-analysis.
+  def incremental_plt_file, do: project_file(".iplt")
+
+  # One file per kind of analysis, so that one kind never reuses another's warnings.
+  def result_cache_file(:classic), do: project_file(".results")
+  def result_cache_file(:incremental), do: project_file(".iplt.results")
+  def result_cache_file(:cutoff), do: project_file(".cutoff.results")
+
+  defp project_file(extension) do
+    name = Mix.Project.config()[:app] || "umbrella"
+    base = "dialyxir_erlang-#{otp_vsn()}_elixir-#{System.version()}_#{name}-#{build_env()}"
+    Path.join(local_path(), base <> extension)
+  end
+
+  # Returns `{files, warning_files}`. An incremental PLT holds the project and all of its
+  # dependencies, and Dialyzer reports warnings only for `warning_files`.
+  def incremental_files do
+    project_files = dialyzer_files()
+    project_beams = MapSet.new(project_files, &Path.basename/1)
+
+    # Dialyzer keeps one path per module, so drop the dependency copies of project
+    # modules, including the unconsolidated beams of project protocols.
+    dependency_files =
+      (@erlang_apps ++ @elixir_apps ++ cons_apps())
+      |> Enum.uniq()
+      |> Enum.flat_map(&app_beam_files/1)
+      |> Enum.reject(&MapSet.member?(project_beams, Path.basename(&1)))
+
+    {project_files ++ dependency_files, project_files}
+  end
+
+  defp app_beam_files(app) do
+    case :code.lib_dir(app) do
+      {:error, :bad_name} ->
+        error("Unknown application #{inspect(app)}")
+        []
+
+      dir ->
+        [dir, "ebin", "*.beam"] |> Path.join() |> Path.wildcard() |> Enum.map(&to_charlist/1)
     end
   end
 
@@ -43,6 +110,21 @@ defmodule Dialyxir.Project do
       with the :no_warn key e.g. `dialyzer: plt_file: {:no_warn, "~/mypltfile"}`
       """)
     end
+  end
+
+  # A project's own modules are analysed on every run, so the deps PLT needs them only when
+  # some are not: umbrella children analyse just their own app, and the path options skip files.
+  def deps_plt_apps do
+    own_app = Mix.Project.config()[:app]
+
+    analysed_in_full? =
+      not Mix.Project.umbrella?() and
+        Enum.all?(
+          [:paths, :excluded_paths, :exclude_files],
+          &(dialyzer_config()[&1] in [nil, []])
+        )
+
+    if analysed_in_full?, do: cons_apps() -- [own_app], else: cons_apps()
   end
 
   def cons_apps do

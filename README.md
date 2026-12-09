@@ -52,6 +52,9 @@ mix dialyzer
     * `--format ignore_file_strict` - format warnings as `{file, warning_description}` entries for an Elixir term ignore file.
   * `--quiet`                       - suppress all informational messages.
   * `--quiet-with-result`           - suppress all informational messages except for the final result message.
+  * `--incremental`                 - use Dialyzer's incremental mode (OTP 26+). `--no-incremental` turns it off. See [Incremental mode](#incremental-mode).
+  * `--no-cache`                    - run the analysis even when nothing changed since the last run. See [Result cache](#result-cache).
+  * `--full`                        - with early cutoff on, analyse every module. See [Early cutoff](#early-cutoff).
 
 Warning flags passed to this task are passed on to `:dialyzer` - e.g.
 
@@ -158,6 +161,39 @@ def project do
   ]
 end
 ```
+
+#### Incremental mode
+
+On OTP 26 and later, Dialyzer can run incrementally. Turn it on in the project config, or pass `--incremental`:
+
+```elixir
+def project do
+  [
+    app: :my_app,
+    version: "0.0.1",
+    deps: deps,
+    dialyzer: [incremental: true]
+  ]
+end
+```
+
+In incremental mode there are no core PLTs and no deps PLT. Dialyzer keeps one PLT that holds the project, its dependencies (chosen as described above), and the warnings that it found in each module. On the next run, Dialyzer analyses again only the modules that changed and the modules that depend on them. For all other modules, it uses the stored warnings. If nothing changed, the run reads the stored warnings and does no analysis.
+
+The first run analyses everything, so it takes about as long as building the classic PLTs from nothing. The PLT is `_build/$MIX_ENV/dialyxir_erlang-$OTP_VERSION_elixir-$ELIXIR_VERSION_$APP-$MIX_ENV.iplt` (`:plt_local_path` changes the directory). In CI, cache this file the same way as the classic PLT. Dialyxir reports only warnings in the project's own modules. `mix dialyzer --plt` builds the PLT and does not print warnings.
+
+#### Dialyzer internals
+
+With `dialyzer: [internals: true]` in `mix.exs`, Dialyxir calls Dialyzer below its public API where that is faster. A classic analysis then skips Dialyzer's PLT kind check, which decodes the whole PLT twice before loading it: 1.3 to 2.3 seconds per run on the projects measured, more with a larger PLT. On Dialyzer versions other than 5.1 to 6.x (OTP 26 to 29), and on any Dialyzer error, Dialyxir uses the public API. The `DIALYXIR_INTERNALS` environment variable (`true` or `false`) overrides the setting.
+
+#### Early cutoff
+
+With `dialyzer: [cutoff: true]` in `mix.exs`, a classic analysis re-analyses only what an edit affects. This calls Dialyzer below its public API. The first run analyses every module and stores each module's results, warnings and call edges next to the PLT, with a copy of the PLT that loads in parallel. A later run re-analyses the modules whose code changed, then, wave by wave, the callers of every function whose inferred type or spec changed, and reuses the stored warnings for everything else.
+
+The warnings matched a full analysis in every case tested, but a stored result can differ from a full analysis's for a recursive type at Dialyzer's depth limit. A run with `--full` is a full analysis, as is the first run after the options, the deps PLT or the Dialyzer version change, and a run where a quarter or more of the modules changed, which is faster analysed in full. Elixir's debug info holds the absolute source path, and Mix recompiles everything when a project moves, so state copied into another worktree or checkout path counts every module as changed. A full analysis prints a line when its results differ from the stored ones; Dialyzer's own results can also vary slightly between runs for some modules, which shows up the same way. On Dialyzer versions other than 5.1 to 6.0 (OTP 26 to 29), and on any error, Dialyxir runs a normal analysis. The `DIALYXIR_CUTOFF` environment variable (`true` or `false`) overrides the setting. The state is stored next to the PLT, so a CI job that caches the PLT folder runs partial analyses too: set `DIALYXIR_CUTOFF=false` or pass `--full` there if CI should always run a full analysis.
+
+#### Result cache
+
+After each analysis, Dialyxir stores Dialyzer's warnings next to the PLT, together with a fingerprint of what produced them: the Dialyzer and OTP versions, the options, and the debug info of the analysed `.beam` files (the only part Dialyzer reads) and the classic PLT. When the next run has the same fingerprint, Dialyxir reuses the stored warnings and does not run the analysis. Ignore files and output formats still apply on every run. Pass `--no-cache` to always run the analysis.
 
 #### Explanations
 

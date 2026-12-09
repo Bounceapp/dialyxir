@@ -56,6 +56,76 @@ defmodule Dialyxir.ProjectTest do
     end)
   end
 
+  test "Deps PLT leaves out the project's own app" do
+    in_project(:default_apps, fn ->
+      assert :default_apps in Project.cons_apps()
+      refute :default_apps in Project.deps_plt_apps()
+      assert :public_key in Project.deps_plt_apps()
+    end)
+  end
+
+  test "Deps PLT keeps umbrella children for runs from a child" do
+    in_project(:umbrella, fn ->
+      assert Enum.all?([:first_one, :second_one], &(&1 in Project.deps_plt_apps()))
+    end)
+  end
+
+  test "Incremental mode is read from config" do
+    in_project(:incremental, fn -> assert Project.incremental?() end)
+    in_project(:default_apps, fn -> refute Project.incremental?() end)
+  end
+
+  test "Early cutoff is read from config, and DIALYXIR_CUTOFF overrides it" do
+    in_project(:incremental, fn -> assert Project.cutoff?() end)
+    in_project(:default_apps, fn -> refute Project.cutoff?() end)
+
+    try do
+      System.put_env("DIALYXIR_CUTOFF", "false")
+      in_project(:incremental, fn -> refute Project.cutoff?() end)
+      System.put_env("DIALYXIR_CUTOFF", "true")
+      in_project(:default_apps, fn -> assert Project.cutoff?() end)
+    after
+      System.delete_env("DIALYXIR_CUTOFF")
+    end
+  end
+
+  test "Internals are read from config, and DIALYXIR_INTERNALS overrides it" do
+    in_project(:incremental, fn -> assert Project.internals?() end)
+    in_project(:default_apps, fn -> refute Project.internals?() end)
+
+    try do
+      System.put_env("DIALYXIR_INTERNALS", "false")
+      in_project(:incremental, fn -> refute Project.internals?() end)
+      System.put_env("DIALYXIR_INTERNALS", "true")
+      in_project(:default_apps, fn -> assert Project.internals?() end)
+    after
+      System.delete_env("DIALYXIR_INTERNALS")
+    end
+  end
+
+  test "Incremental PLT is named after the project app" do
+    in_project(:incremental, fn ->
+      assert Project.incremental_plt_file() =~ ~r/_build\/.*_incremental-test\.iplt$/
+    end)
+  end
+
+  test "Incremental files hold each module once and warn only on the project" do
+    in_project(:incremental, fn ->
+      {files, warning_files} = Project.incremental_files()
+      basenames = Enum.map(files, &Path.basename/1)
+
+      assert warning_files == Project.dialyzer_files()
+      assert basenames == Enum.uniq(basenames)
+      assert Enum.all?(warning_files, &(&1 in files))
+      assert "Elixir.Enum.beam" in basenames
+      assert "lists.beam" in basenames
+      assert "Elixir.Logger.beam" in basenames
+
+      [protocol] = Enum.filter(files, &(Path.basename(&1) == "Elixir.Incremental.Shape.beam"))
+      assert to_string(protocol) =~ "consolidated"
+    end)
+  end
+
   test "App list for default contains direct and
         indirect :application dependencies" do
     in_project(:default_apps, fn ->
